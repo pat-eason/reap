@@ -1,0 +1,33 @@
+namespace reap
+
+test "a merged worktree is removable only when nothing is at risk" {
+    assert verdict(Facts { merged_pr: true }) == .Remove
+    assert verdict(Facts { merged_pr: true, dirty: true }) == .Dirty
+    assert verdict(Facts { merged_pr: true, in_use: true }) == .InUse
+    assert verdict(Facts { merged_pr: true, locked: true }) == .Locked
+}
+
+test "a new branch with no commits is never marked removable" {
+    assert verdict(Facts { contained: true }) == .Check
+    assert verdict(Facts {}) == .Keep
+}
+
+test "parses porcelain records" {
+    let text = "worktree /r\nHEAD aaa\nbranch refs/heads/main\n\nworktree /w t\nHEAD bbb\nbranch refs/heads/feature/x\nlocked why\n\nworktree /gone\nHEAD ccc\ndetached\nprunable gone\n"
+    let t = parse_worktrees("/r", text)
+    assert t.len() == 3
+    assert t[1].path == "/w t" && t[1].branch == "feature/x" && t[1].locked
+    assert t[2].missing && t[2].branch == ""
+}
+
+test "occupancy matches the folder and its children, not siblings" {
+    assert occupied(["/a/b/c"], "/a/b")
+    assert occupied(["/a/b"], "/a/b")
+    assert !occupied(["/a/bee"], "/a/b")
+}
+
+test "sizes and quoting" {
+    assert sum_du("10\t/a\n20\t/b\n") == 30
+    assert human(1572864) == "1.5G" && human(2048) == "2M" && human(5) == "5K"
+    assert quoted("it's") == "'it'\\''s'"
+}
