@@ -17,6 +17,26 @@ reap ~/code ~/work
 4 worktrees, 9.8G of build output, 1.2G of it in worktrees marked REMOVE
 ```
 
+## Handoff prompt
+
+Paste this into your coding agent:
+
+```text
+Set up reap for me.
+
+1. Clone https://github.com/pat-eason/reap into a new directory and read README.md.
+2. Get Blood 0.0.25. If `blood` is already installed, run `blood toolchain install 0.0.25`.
+   If not, download https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh,
+   read it, run `sh install.sh --version 0.0.25` and add ~/.blood/bin to PATH.
+3. In the clone, run `blood test`, then `blood build reap.main -o bin/reap`. Stop and report any failure.
+4. Check `gh auth status`, then run `./bin/reap <folder holding my repos>` and summarize the result.
+
+Rules: reap only reports. Do not run any command it prints, or delete any build folder, until
+I say which ones. Ask before putting it on PATH.
+To change the code, read https://github.com/anomalyco/blood/blob/v0.0.25/skills/blood/SKILL.md first,
+add a test, and work on a branch.
+```
+
 ## Build
 
 You'll need Blood 0.0.25 (pre-alpha), Clang 16+, `git`, `gh` (signed in), `lsof`, `du` and `find`; I've only built and tried it on macOS arm64.
