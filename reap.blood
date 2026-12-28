@@ -1,0 +1,265 @@
+/// reap: find git worktrees that are safe to remove and the build output they hold.
+/// Read only. It prints the removal commands and never runs them.
+namespace reap
+
+pub struct Tree {
+    repo: str
+    path: str
+    head: str = ""
+    branch: str = ""
+    locked: bool = false
+    missing: bool = false
+}
+
+@derive(Copy)
+pub struct Facts {
+    missing: bool = false
+    locked: bool = false
+    in_use: bool = false
+    dirty: bool = false
+    merged_pr: bool = false
+    contained: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Verdict {
+    Prune
+    Locked
+    InUse
+    Dirty
+    Remove
+    Check
+    Keep
+}
+
+/// Anything that could lose work or break a running process wins over "merged".
+pub fn verdict(f: Facts) -> Verdict {
+    if f.missing { return .Prune }
+    if f.locked { return .Locked }
+    if f.in_use { return .InUse }
+    if f.dirty { return .Dirty }
+    if f.merged_pr { return .Remove }
+    if f.contained { return .Check }
+    .Keep
+}
+
+priv fn label(v: Verdict) -> str {
+    match v {
+        .Prune => "PRUNE  folder is gone",
+        .Locked => "KEEP   locked",
+        .InUse => "KEEP   a process is running in it",
+        .Dirty => "KEEP   uncommitted changes",
+        .Remove => "REMOVE PR merged at this commit",
+        .Check => "CHECK  no commits of its own (new or merged without PR)",
+        .Keep => "KEEP   not merged",
+    }
+}
+
+/// Parses `git worktree list --porcelain`. The first record is the main checkout.
+pub fn parse_worktrees(repo: str, text: str) -> Vec<Tree> {
+    let out: Vec<Tree> = []
+    for block in text.split("\n\n") {
+        let t = Tree { repo: repo.clone(), path: "" }
+        for line in block.split("\n") {
+            if line.starts_with("worktree ") { t.path = line[9..].clone() }
+            if line.starts_with("HEAD ") { t.head = line[5..].clone() }
+            if line.starts_with("branch refs/heads/") { t.branch = line[18..].clone() }
+            if line == "locked" || line.starts_with("locked ") { t.locked = true }
+            if line == "prunable" || line.starts_with("prunable ") { t.missing = true }
+        }
+        if !t.path.is_empty() { out.push(move t) }
+    }
+    out
+}
+
+/// Sums the first column of `du -sk` output.
+pub fn sum_du(text: str) -> u64 {
+    let total: u64 = 0
+    for line in text.split("\n") {
+        let cols = line.split("\t")
+        if cols.len() >= 2 { total += std.num.parse_u64(cols[0].trim()) ?? 0 }
+    }
+    total
+}
+
+pub fn human(kb: u64) -> str {
+    if kb >= 1048576 { return "${kb / 1048576}.${(kb % 1048576) * 10 / 1048576}G" }
+    if kb >= 1024 { return "${kb / 1024}M" }
+    "${kb}K"
+}
+
+pub fn quoted(s: str) -> str {
+    let escaped = s.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+/// Whether any process working directory or running program is `dir` or inside it.
+pub fn occupied(cwds: Vec<str>, dir: str) -> bool {
+    let inside = "$dir/"
+    for c in cwds {
+        if c == dir || c.starts_with(inside) { return true }
+    }
+    false
+}
+
+/// Runs a command in `cwd`; `.None` when it can't start, times out or exits nonzero.
+priv fn run(cwd: str, argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i].clone()) }
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, 120_000_000_000)
+    try {
+        let res = std.sys.Process.run(cmd)?
+        .Some(res.stdout)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None,
+    }
+}
+
+priv fn default_ref(repo: str) -> str needs { std.sys.Process } {
+    if run(repo, ["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) is .Some(r) { return r.trim().clone() }
+    if run(repo, ["git", "rev-parse", "--verify", "origin/main"]) is .Some(_) { return "origin/main" }
+    "main"
+}
+
+priv fn build_kb(dir: str) -> u64 needs { std.sys.Process } {
+    let argv: Vec<str> = ["find", dir.clone(), "-type", "d", "(", "-name", "node_modules", "-o", "-name", "target", "-o", "-name", "dist", "-o", "-name", ".next", "-o", "-name", ".turbo", ")", "-prune", "-exec", "du", "-sk", "{}", "+"]
+    sum_du(run(dir, argv) ?? "")
+}
+
+priv fn inspect(t: Tree, base: str, cwds: Vec<str>) -> Facts needs { std.sys.Process } {
+    let f = Facts { missing: t.missing, locked: t.locked }
+    if t.missing { return f }
+    f.in_use = occupied(cwds, t.path)
+    // An unreadable status counts as dirty: never suggest removing what can't be checked.
+    let status = run(t.path, ["git", "status", "--porcelain"]) ?? "?"
+    f.dirty = !status.trim().is_empty()
+    if f.in_use || f.dirty || f.locked { return f }
+    f.contained = run(t.path, ["git", "merge-base", "--is-ancestor", "HEAD", base.clone()]) is .Some(_)
+    if !t.branch.is_empty() {
+        let prs = run(t.path, ["gh", "pr", "list", "--head", t.branch.clone(), "--state", "merged", "--limit", "20", "--json", "headRefOid"]) ?? ""
+        f.merged_pr = !t.head.is_empty() && prs.contains(t.head)
+    }
+    f
+}
+
+/// Ignored files that `git worktree remove` would delete along with the folder.
+priv fn env_files(dir: str) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    let text = run(dir, ["git", "status", "--porcelain", "--ignored"]) ?? ""
+    for line in text.split("\n") {
+        if line.starts_with("!! ") && line.contains(".env") { out.push(line[3..].clone()) }
+    }
+    out
+}
+
+/// Git checkouts (with a real `.git` directory) under `root`, at most `depth` levels down.
+priv fn find_repos(root: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(root)? } catch {
+        // A folder we may not read holds nothing we could clean up.
+        std.sys.IoError { .. } => return,
+    }
+    for e in entries {
+        if e.name == ".git" && e.kind is .Dir {
+            out.push(root.clone())
+            return
+        }
+    }
+    if depth == 0 { return }
+    for e in entries {
+        if e.kind is .Dir && !e.name.starts_with(".") && e.name != "node_modules" {
+            find_repos("$root/${e.name}", depth - 1, mut out)
+        }
+    }
+}
+
+priv struct Row {
+    kb: u64
+    text: str
+    command: str
+}
+
+priv fn report(roots: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let repos: Vec<str> = []
+    for r in roots { find_repos(r, 3, mut repos) }
+    let cwds: Vec<str> = []
+    let lsof = std.sys.command("lsof")
+    for a in ["-d", "cwd,txt", "-Fn"] { std.sys.arg(mut lsof, a) }
+    // lsof exits nonzero when it can't read some process, with the rest still printed.
+    let seen = std.sys.Process.run_status(lsof)?
+    for line in seen.stdout.split("\n") {
+        if line.starts_with("n/") { cwds.push(line[1..].clone()) }
+    }
+    if cwds.is_empty() {
+        std.sys.Stdio.eprintln("reap: lsof gave no open folders or programs, so it can't tell what is in use")
+        std.sys.Process.exit(1)
+    }
+    let rows: Vec<Row> = []
+    let total: u64 = 0
+    let free: u64 = 0
+    let idle: u64 = 0
+    for repo in repos {
+        let trees = parse_worktrees(repo, run(repo, ["git", "worktree", "list", "--porcelain"]) ?? "")
+        if trees.len() < 2 { continue }
+        std.sys.Stdio.eprintln("scanning $repo (${trees.len() - 1} worktrees)")
+        let base = default_ref(repo)
+        for i in 1..trees.len() {
+            let t = trees.get_view(i)
+            if t is .Some(tree) {
+                let v = verdict(inspect(tree, base, cwds))
+                let kb = if tree.missing { 0 } else { build_kb(tree.path) }
+                total += kb
+                let name = if tree.branch.is_empty() { "(detached)" } else { tree.branch.clone() }
+                let text = "${label(v)}\n         $name\n         ${tree.path}"
+                let command = ""
+                if v == .Keep || v == .Check { idle += kb }
+                if v == .Remove {
+                    free += kb
+                    for e in env_files(tree.path) { text.push("\n         note: removing also deletes ignored $e") }
+                    command = "git -C ${quoted(repo)} worktree remove ${quoted(tree.path)}"
+                }
+                if v == .Prune { command = "git -C ${quoted(repo)} worktree prune" }
+                rows.push(Row { kb, text: move text, command: move command })
+            }
+        }
+    }
+    rows.sort_by { a, b => b.kb.cmp(a.kb) }
+    for r in rows { std.sys.Stdio.write_out("${human(r.kb)}\t${r.text}\n")? }
+    std.sys.Stdio.write_out("\n${rows.len()} worktrees, ${human(total)} of build output, ${human(free)} of it in worktrees marked REMOVE\n")?
+    std.sys.Stdio.write_out("${human(idle)} more sits in KEEP or CHECK worktrees with nothing running and no uncommitted changes; a rebuild brings it back\n")?
+    let first = true
+    let printed: Set<str> = []
+    for r in rows {
+        if !r.command.is_empty() && printed.insert(r.command.clone()) {
+            if first {
+                std.sys.Stdio.write_out("\nTo clean up:\n")?
+                first = false
+            }
+            std.sys.Stdio.write_out("  ${r.command}\n")?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let roots = std.os.args()
+    if roots.is_empty() {
+        let home = std.sys.Env.var("HOME") ?? "."
+        roots.push("$home/Projects")
+    }
+    for r in roots {
+        if r.starts_with("-") {
+            std.sys.Stdio.eprintln("usage: reap [DIR...]   (default ~/Projects; read only)")
+            return 2
+        }
+    }
+    try {
+        report(roots)?
+        0
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("reap: I/O failure")
+            1
+        }
+    }
+}
